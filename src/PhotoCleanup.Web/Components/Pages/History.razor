@@ -1,0 +1,156 @@
+@page "/history"
+@rendermode InteractiveServer
+@inject IDbContextFactory<PhotoCleanupDbContext> DbFactory
+@inject QuarantineService Quarantine
+
+<h1>History</h1>
+<p class="sub">Every action, with one-click restore. Quarantined files stay on disk until purged.</p>
+
+@if (_message is not null)
+{
+    <div class="alert @(_ok ? "good" : "bad")">@_message</div>
+}
+
+<div class="row" style="margin-bottom:16px">
+    <button class="secondary" @onclick="Load">Refresh</button>
+    <span class="muted">@_pendingCount.ToString("N0") file(s) in quarantine · @Hex.HumanBytes(_pendingBytes)</span>
+</div>
+
+@if (_batches.Count > 0)
+{
+    <h2>Quarantine batches</h2>
+    <p class="sub">
+        Restoring puts every file back at its exact original path. Any file whose original location is
+        now occupied, or whose bytes no longer match what was recorded, is skipped rather than
+        overwritten.
+    </p>
+
+    @if (_pendingCount > 0)
+    {
+        <div class="row" style="margin-bottom:14px">
+            @if (!_confirmingRestoreAll)
+            {
+                <button class="danger" @onclick="() => _confirmingRestoreAll = true">
+                    Restore ALL @_pendingCount.ToString("N0") file(s)
+                </button>
+            }
+            else
+            {
+                <span class="muted">Put all @_pendingCount.ToString("N0") file(s) back where they came from?</span>
+                <button class="danger" @onclick="() => RestoreMany(null)" disabled="@_busy">Yes, restore everything</button>
+                <button class="secondary" @onclick="() => _confirmingRestoreAll = false" disabled="@_busy">Cancel</button>
+            }
+            @if (_busy)
+            {
+                <span class="muted">Working...</span>
+            }
+        </div>
+    }
+
+    <table>
+        <thead><tr><th>Batch</th><th>Files</th><th>Size</th><th>When</th><th></th></tr></thead>
+        <tbody>
+        @foreach (var b in _batches)
+        {
+            <tr>
+                <td title="@b.Folder">@Path.GetFileName(b.Folder)</td>
+                <td>@b.PendingFiles.ToString("N0")</td>
+                <td>@Hex.HumanBytes(b.PendingBytes)</td>
+                <td>@b.LastUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm")</td>
+                <td><button class="secondary" @onclick="() => RestoreMany(b.Folder)" disabled="@_busy">Restore batch</button></td>
+            </tr>
+        }
+        </tbody>
+    </table>
+}
+
+@if (_actions is null)
+{
+    <p class="muted">Loading...</p>
+}
+else if (_actions.Count == 0)
+{
+    <p class="muted">Nothing has been moved yet.</p>
+}
+else
+{
+    <table>
+        <thead>
+        <tr><th>When</th><th>Action</th><th>File</th><th>Size</th><th>SHA-256</th><th>Status</th><th></th></tr>
+        </thead>
+        <tbody>
+        @foreach (var a in _actions)
+        {
+            <tr>
+                <td>@a.PerformedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm")</td>
+                <td>@a.ActionType</td>
+                <td title="@a.OriginalPath">@Path.GetFileName(a.OriginalPath)</td>
+                <td>@Hex.HumanBytes(a.SizeBytes)</td>
+                <td class="muted">@a.Sha256AtAction.Short()</td>
+                <td>
+                    @if (a.PurgedUtc is not null) { <span class="pill">Purged</span> }
+                    else if (a.RestoredUtc is not null) { <span class="pill keeper">Restored</span> }
+                    else if (a.ActionType == ActionType.Quarantine) { <span class="pill">In quarantine</span> }
+                </td>
+                <td>
+                    @if (a.ActionType == ActionType.Quarantine && a.RestoredUtc is null && a.PurgedUtc is null)
+                    {
+                        <button class="secondary" @onclick="() => Restore(a.ActionId)">Restore</button>
+                    }
+                </td>
+            </tr>
+        }
+        </tbody>
+    </table>
+}
+
+@code {
+    private List<ActionRecord>? _actions;
+    private List<QuarantineService.QuarantineBatch> _batches = [];
+    private string? _message;
+    private bool _ok, _busy, _confirmingRestoreAll;
+    private int _pendingCount;
+    private long _pendingBytes;
+
+    protected override async Task OnInitializedAsync() => await Load();
+
+    private async Task Load()
+    {
+        await using var db = await DbFactory.CreateDbContextAsync();
+        _actions = await db.Actions.AsNoTracking()
+            .OrderByDescending(a => a.PerformedUtc).Take(500).ToListAsync();
+
+        var pending = db.Actions.AsNoTracking().Where(a =>
+            a.ActionType == ActionType.Quarantine && a.RestoredUtc == null && a.PurgedUtc == null);
+        _pendingCount = await pending.CountAsync();
+        _pendingBytes = await pending.SumAsync(a => (long?)a.SizeBytes) ?? 0;
+        _batches = await Quarantine.ListBatchesAsync();
+    }
+
+    private async Task RestoreMany(string? batchFolder)
+    {
+        _busy = true;
+        try
+        {
+            var (restored, skipped, problems) = await Quarantine.RestoreAllAsync(batchFolder);
+            _ok = skipped == 0;
+            _message = $"Restored {restored:N0} file(s)." +
+                       (skipped > 0 ? $" {skipped:N0} could not be restored: " +
+                                      string.Join(" | ", problems.Take(5)) : "");
+            await Load();
+        }
+        finally
+        {
+            _busy = false;
+            _confirmingRestoreAll = false;
+        }
+    }
+
+    private async Task Restore(long actionId)
+    {
+        var error = await Quarantine.RestoreAsync(actionId);
+        _ok = error is null;
+        _message = error ?? "File restored to its original location.";
+        await Load();
+    }
+}

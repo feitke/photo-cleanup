@@ -1,0 +1,151 @@
+@page "/plan"
+@rendermode InteractiveServer
+@inject PlanBuilder Builder
+@inject QuarantineService Quarantine
+@inject PhotoCleanupOptions Options
+
+<h1>Review plan</h1>
+<p class="sub">
+    Nothing is deleted. Approved files are moved to a dated quarantine folder with a manifest,
+    and can be restored from History at any time.
+</p>
+
+<div class="row" style="margin-bottom:16px">
+    <button class="secondary" @onclick="Build">Rebuild plan</button>
+    @if (_plan is { FileCount: > 0 } && _validation is { IsValid: true })
+    {
+        @if (!_confirming)
+        {
+            <button class="danger" @onclick="() => _confirming = true">Move @_plan.FileCount file(s) to quarantine</button>
+        }
+        else
+        {
+            <span class="muted">Move @_plan.FileCount file(s), freeing @Hex.HumanBytes(_plan.TotalBytes)?</span>
+            <button class="danger" @onclick="Execute" disabled="@_busy">Yes, do it</button>
+            <button class="secondary" @onclick="() => _confirming = false" disabled="@_busy">Cancel</button>
+        }
+    }
+</div>
+
+@if (_outcome is not null)
+{
+    <div class="alert good">
+        Moved <strong>@_outcome.Moved</strong> file(s) to quarantine, freeing
+        <strong>@Hex.HumanBytes(_outcome.BytesReclaimed)</strong>.
+        @if (_outcome.Skipped > 0)
+        {
+            <text> @_outcome.Skipped item(s) were skipped.</text>
+        }
+    </div>
+    @if (_outcome.Warnings.Count > 0)
+    {
+        <div class="alert warn">
+            <strong>Skipped or refused:</strong>
+            <ul>@foreach (var w in _outcome.Warnings) { <li>@w</li> }</ul>
+        </div>
+    }
+}
+
+@if (_plan is null)
+{
+    <p class="muted">Building...</p>
+}
+else if (_plan.FileCount == 0)
+{
+    <div class="alert good">
+        No groups are approved yet. Review duplicates and approve the ones you want cleaned up.
+    </div>
+}
+else
+{
+    @if (_validation is { IsValid: false })
+    {
+        @if (_validation.Violations.Any(v => v.Rule == "Unhashed"))
+        {
+            <div class="alert warn">
+                <strong>These files just need verifying.</strong> Files flagged <em>Unhashed</em> have
+                never been read in full, and nothing is deleted without being read first. Run a scan
+                from the Dashboard - the final stage computes SHA-256 for every duplicate-group
+                member - then come back and rebuild the plan.
+            </div>
+        }
+
+        <div class="alert bad">
+            <strong>The safety validator rejected this plan (@_validation.Violations.Count issue(s)).
+            Nothing can be moved until these are resolved.</strong>
+            <ul>
+                @foreach (var v in _validation.Violations.Take(50))
+                {
+                    <li><strong>@v.Rule</strong> — @v.Message</li>
+                }
+            </ul>
+        </div>
+    }
+    else
+    {
+        <div class="alert good">
+            Safety validator passed all checks, including the last-copy invariant:
+            every group retains at least one file.
+        </div>
+    }
+
+    <div class="cards">
+        <div class="card"><div class="label">Files to move</div><div class="value">@_plan.FileCount.ToString("N0")</div></div>
+        <div class="card"><div class="label">Space freed</div><div class="value good">@Hex.HumanBytes(_plan.TotalBytes)</div></div>
+        <div class="card"><div class="label">Groups</div><div class="value">@_plan.GroupCount.ToString("N0")</div></div>
+        <div class="card"><div class="label">Quarantine</div>
+            <div class="value" style="font-size:13px">@Options.QuarantineFolderName</div></div>
+    </div>
+
+    <h2>Files that would be moved</h2>
+    <table>
+        <thead><tr><th>File</th><th>Size</th><th>Group</th><th>SHA-256</th></tr></thead>
+        <tbody>
+        @foreach (var i in _plan.Items.Take(500))
+        {
+            <tr>
+                <td title="@i.FullPath">@i.RelativePath</td>
+                <td>@Hex.HumanBytes(i.SizeBytes)</td>
+                <td>@i.GroupId</td>
+                <td class="muted">@i.Sha256.Short()</td>
+            </tr>
+        }
+        </tbody>
+    </table>
+    @if (_plan.FileCount > 500)
+    {
+        <p class="muted">Showing the first 500 of @_plan.FileCount.ToString("N0").</p>
+    }
+}
+
+@code {
+    private DeletePlan? _plan;
+    private PlanValidationResult? _validation;
+    private QuarantineOutcome? _outcome;
+    private bool _confirming, _busy;
+
+    protected override async Task OnInitializedAsync() => await Build();
+
+    private async Task Build()
+    {
+        _confirming = false;
+        _plan = await Builder.BuildAsync();
+        _validation = await Builder.ValidateAsync(_plan);
+    }
+
+    private async Task Execute()
+    {
+        if (_plan is null) return;
+        _busy = true;
+        try
+        {
+            _outcome = await Quarantine.ExecuteAsync(_plan);
+            await Build();
+        }
+        finally
+        {
+            _busy = false;
+            _confirming = false;
+        }
+    }
+}

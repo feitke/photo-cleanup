@@ -1,0 +1,289 @@
+@page "/groups/{Kind}"
+@rendermode InteractiveServer
+@inject IDbContextFactory<PhotoCleanupDbContext> DbFactory
+@inject NavigationManager Nav
+@inject PhotoCleanupOptions Options
+
+<h1>@Title</h1>
+<p class="sub">@Blurb</p>
+
+@if (_groups is null)
+{
+    <p class="muted">Loading...</p>
+}
+else if (_groups.Count == 0)
+{
+    <div class="alert good">Nothing to review here.</div>
+}
+else
+{
+    <div class="row" style="margin-bottom:16px">
+        <span class="muted">Page @(_page + 1) of @_pageCount · @_totalGroups.ToString("N0") group(s) ·
+            @Hex.HumanBytes(_totalWaste) recoverable</span>
+        <button class="secondary" @onclick="() => Go(-1)" disabled="@(_page == 0)">Previous</button>
+        <button class="secondary" @onclick="() => Go(1)" disabled="@(_page >= _pageCount - 1)">Next</button>
+        @if (_type == GroupType.Exact)
+        {
+            <button class="secondary" @onclick="ApproveAllOnPage">Approve this page</button>
+
+            @if (!_confirmingApproveAll)
+            {
+                <button @onclick="() => _confirmingApproveAll = true">
+                    Approve ALL @_totalGroups.ToString("N0") groups
+                </button>
+            }
+            else
+            {
+                <span class="muted">
+                    Approve all @_totalGroups.ToString("N0") groups, queueing
+                    @Hex.HumanBytes(_totalWaste) for cleanup?
+                </span>
+                <button @onclick="ApproveAll" disabled="@_busy">Yes, approve all</button>
+                <button class="secondary" @onclick="() => _confirmingApproveAll = false" disabled="@_busy">Cancel</button>
+            }
+        }
+        @if (_approvedCount > 0)
+        {
+            <button class="secondary" @onclick="UnapproveAll">
+                Unapprove all (@_approvedCount.ToString("N0"))
+            </button>
+        }
+    </div>
+
+    @if (_type == GroupType.Exact)
+    {
+        <div class="alert good">
+            Every file in these groups is byte-for-byte identical, so approving in bulk is safe:
+            one copy of each is always kept, and nothing is deleted - approved files move to
+            quarantine and can be restored. Review the plan before confirming.
+        </div>
+    }
+
+    @if (_type != GroupType.Exact)
+    {
+        <div class="alert warn">
+            These files are <strong>not</strong> identical. Look at each one before approving:
+            a resized export and its original are genuinely different files, and only you can say
+            which to keep. Bulk approval is deliberately unavailable here.
+        </div>
+    }
+
+    @foreach (var g in _groups)
+    {
+        <div class="group">
+            <header>
+                <div>
+                    <strong>@g.MemberCount file(s)</strong>
+                    @if (_type != GroupType.Exact && g.MemberCount >= Options.MaxNearGroupSize)
+                    {
+                        <span class="pill" style="color:var(--warn);border-color:var(--warn)"
+                              title="This group hit the size cap, which usually means the similarity threshold is too loose for this material.">
+                            hit size cap - threshold may be too loose
+                        </span>
+                    }
+                    <span class="muted"> · @Hex.HumanBytes(g.WastedBytes) recoverable</span>
+                    @if (g.ApprovedUtc is not null)
+                    {
+                        <span class="pill keeper">Approved</span>
+                    }
+                </div>
+                <div class="row">
+                    @if (g.ApprovedUtc is null)
+                    {
+                        <button @onclick="() => Approve(g.GroupId)">Approve this group</button>
+                    }
+                    else
+                    {
+                        <button class="secondary" @onclick="() => Unapprove(g.GroupId)">Remove from plan</button>
+                    }
+                </div>
+            </header>
+
+            <div class="tiles">
+                @foreach (var m in g.Members.OrderByDescending(m => m.IsKeeper).ThenBy(m => m.Distance))
+                {
+                    var f = m.File!;
+                    <div class="tile @(m.IsKeeper ? "keeper" : "")" @onclick="() => SetKeeper(g.GroupId, f.FileId)">
+                        @if (f.IsPlaceholder)
+                        {
+                            <div class="noimg">Cloud-only file.<br />Not downloaded, so no preview and never deleted.</div>
+                        }
+                        else
+                        {
+                            <img src="@($"/thumb/{f.FileId}?w=400")" loading="lazy" alt="@f.FileName" />
+                        }
+                        <div class="meta">
+                            <strong>@f.FileName</strong><br />
+                            @Hex.HumanBytes(f.SizeBytes)
+                            @if (f.ImageMeta is { Width: > 0 })
+                            {
+                                <text> · @f.ImageMeta.Width&times;@f.ImageMeta.Height</text>
+                            }
+                            @if (f.VideoMeta is not null)
+                            {
+                                <text> · @f.VideoMeta.Width&times;@f.VideoMeta.Height · @f.VideoMeta.DurationSeconds.ToString("0.#")s</text>
+                            }
+                            <br />
+                            @(f.ImageMeta?.DateTakenUtc ?? f.VideoMeta?.RecordedUtc ?? f.CreatedUtc)
+                            <br />
+                            <span title="@f.RelativePath">@Shorten(f.RelativePath)</span>
+                            <br />
+                            @if (m.IsKeeper)
+                            {
+                                <span class="pill keeper">KEEP — @m.KeeperReason</span>
+                            }
+                            else
+                            {
+                                <span class="pill">
+                                    @(_type is GroupType.Near or GroupType.NearVideo
+                                        ? $"distance {m.Distance}" : "duplicate")
+                                </span>
+                            }
+                        </div>
+                    </div>
+                }
+            </div>
+        </div>
+    }
+}
+
+@code {
+    [Parameter] public string Kind { get; set; } = "exact";
+
+    private const int PageSize = 20;
+    private GroupType _type;
+    private List<DupGroup>? _groups;
+    private int _page, _pageCount, _totalGroups, _approvedCount;
+    private long _totalWaste;
+    private bool _confirmingApproveAll, _busy;
+
+    private string Title => _type switch
+    {
+        GroupType.Exact => "Exact duplicates",
+        GroupType.Near => "Similar photos",
+        GroupType.NearVideo => "Similar videos",
+        _ => "Same filename, different content"
+    };
+
+    private string Blurb => _type switch
+    {
+        GroupType.Exact => "Byte-for-byte identical (same SHA-256). These are interchangeable, so bulk approval is safe.",
+        GroupType.Near => "Visually similar photos: resized exports, re-compressed shares, light edits.",
+        GroupType.NearVideo => "Videos whose sampled frames match: re-encodes, downscales, container conversions. Trimmed copies are not detected.",
+        _ => "Names normalise to the same key but the content differs. The weakest signal here — review carefully."
+    };
+
+    protected override async Task OnParametersSetAsync()
+    {
+        _type = Kind?.ToLowerInvariant() switch
+        {
+            "near" => GroupType.Near,
+            "nearvideo" => GroupType.NearVideo,
+            "name" => GroupType.Name,
+            _ => GroupType.Exact
+        };
+        _page = 0;
+        await Load();
+    }
+
+    private async Task Load()
+    {
+        await using var db = await DbFactory.CreateDbContextAsync();
+        var q = db.DupGroups.AsNoTracking()
+            .Where(g => g.GroupType == _type && g.ResolvedUtc == null);
+
+        _totalGroups = await q.CountAsync();
+        _totalWaste = await q.SumAsync(g => (long?)g.WastedBytes) ?? 0;
+        _approvedCount = await q.CountAsync(g => g.ApprovedUtc != null);
+        _pageCount = Math.Max(1, (int)Math.Ceiling(_totalGroups / (double)PageSize));
+
+        _groups = await q.OrderByDescending(g => g.WastedBytes)
+            .Skip(_page * PageSize).Take(PageSize)
+            .Include(g => g.Members).ThenInclude(m => m.File).ThenInclude(f => f!.ImageMeta)
+            .Include(g => g.Members).ThenInclude(m => m.File).ThenInclude(f => f!.VideoMeta)
+            .ToListAsync();
+    }
+
+    private async Task Go(int delta)
+    {
+        _page = Math.Clamp(_page + delta, 0, _pageCount - 1);
+        await Load();
+    }
+
+    private async Task Approve(long groupId) => await SetApproval(groupId, DateTime.UtcNow);
+    private async Task Unapprove(long groupId) => await SetApproval(groupId, null);
+
+    private async Task SetApproval(long groupId, DateTime? value)
+    {
+        await using var db = await DbFactory.CreateDbContextAsync();
+        await db.DupGroups.Where(g => g.GroupId == groupId)
+            .ExecuteUpdateAsync(s => s.SetProperty(g => g.ApprovedUtc, value));
+        await Load();
+    }
+
+    /// <summary>
+    /// Approves every group of this type in one statement. With tens of thousands of exact-duplicate
+    /// groups, paging through them by hand is not a workflow anyone would finish - and because the
+    /// members are provably interchangeable there is nothing to weigh up per group.
+    /// ExecuteUpdate keeps it a single round trip rather than loading every entity.
+    /// </summary>
+    private async Task ApproveAll()
+    {
+        _busy = true;
+        try
+        {
+            await using var db = await DbFactory.CreateDbContextAsync();
+            await db.DupGroups
+                .Where(g => g.GroupType == _type && g.ResolvedUtc == null && g.ApprovedUtc == null)
+                .ExecuteUpdateAsync(s => s.SetProperty(g => g.ApprovedUtc, DateTime.UtcNow));
+            await Load();
+        }
+        finally
+        {
+            _busy = false;
+            _confirmingApproveAll = false;
+        }
+    }
+
+    private async Task UnapproveAll()
+    {
+        await using var db = await DbFactory.CreateDbContextAsync();
+        await db.DupGroups
+            .Where(g => g.GroupType == _type && g.ResolvedUtc == null && g.ApprovedUtc != null)
+            .ExecuteUpdateAsync(s => s.SetProperty(g => g.ApprovedUtc, (DateTime?)null));
+        await Load();
+    }
+
+    private async Task ApproveAllOnPage()
+    {
+        if (_groups is null) return;
+        var ids = _groups.Select(g => g.GroupId).ToList();
+        await using var db = await DbFactory.CreateDbContextAsync();
+        await db.DupGroups.Where(g => ids.Contains(g.GroupId))
+            .ExecuteUpdateAsync(s => s.SetProperty(g => g.ApprovedUtc, DateTime.UtcNow));
+        await Load();
+    }
+
+    /// <summary>Moving the keeper also recomputes what the group would recover, so the numbers on
+    /// screen always describe the choice actually selected.</summary>
+    private async Task SetKeeper(long groupId, long fileId)
+    {
+        await using var db = await DbFactory.CreateDbContextAsync();
+        var group = await db.DupGroups.Include(g => g.Members).ThenInclude(m => m.File)
+            .FirstOrDefaultAsync(g => g.GroupId == groupId);
+        if (group is null) return;
+
+        foreach (var m in group.Members)
+        {
+            m.IsKeeper = m.FileId == fileId;
+            m.KeeperReason = m.IsKeeper ? "Chosen manually" : null;
+        }
+        group.WastedBytes = group.Members.Where(m => !m.IsKeeper).Sum(m => m.File?.SizeBytes ?? 0);
+
+        await db.SaveChangesAsync();
+        await Load();
+    }
+
+    private static string Shorten(string path) =>
+        path.Length <= 46 ? path : "..." + path[^43..];
+}

@@ -1,0 +1,265 @@
+@page "/"
+@rendermode InteractiveServer
+@implements IDisposable
+@inject ScanCoordinator Scan
+@inject DashboardStats Stats
+@inject PhotoCleanupOptions Options
+@inject PhotoCleanup.Core.Video.FfmpegLocator Ffmpeg
+
+<h1>Dashboard</h1>
+<p class="sub">@(Options.Roots.Count == 0 ? "No folders configured" : string.Join(" · ", Options.Roots))</p>
+
+@if (Options.Roots.Count == 0)
+{
+    <div class="alert bad">
+        <strong>No folders are configured.</strong> Set <code>PhotoCleanup:Roots</code> in
+        <code>appsettings.json</code> and restart. Backslashes must be doubled in JSON.
+    </div>
+}
+
+<h2>Scan</h2>
+<div class="row">
+    <button @onclick="StartScan" disabled="@Scan.IsRunning">
+        @(Scan.IsRunning ? "Scanning..." : "Start scan")
+    </button>
+    @if (!_confirmingFull)
+    {
+        <button class="secondary" @onclick="() => _confirmingFull = true" disabled="@Scan.IsRunning">
+            Full rescan
+        </button>
+    }
+    else
+    {
+        <span class="muted">
+            Clear cached fingerprints and missing flags, then rescan everything? Quarantine history
+            is not affected.
+        </span>
+        <button @onclick="StartFullScan" disabled="@Scan.IsRunning">Yes, full rescan</button>
+        <button class="secondary" @onclick="() => _confirmingFull = false">Cancel</button>
+    }
+    <button class="secondary" @onclick="Cancel" disabled="@(!Scan.IsRunning)">Cancel</button>
+    <button class="secondary" @onclick="Refresh">Refresh stats</button>
+    <span class="pill @StagePillClass">@Scan.Progress.Stage</span>
+    @if (Scan.Progress.Elapsed is { } el)
+    {
+        <span class="muted">@el.ToString(@"hh\:mm\:ss")</span>
+    }
+</div>
+
+<div class="bar @(Scan.Progress.IsIndeterminate ? "indeterminate" : "")">
+    <div style="width:@(Scan.Progress.IsIndeterminate ? "40%" : $"{Scan.Progress.Percent:0.#}%")"></div>
+</div>
+
+<p class="muted">
+    @Scan.Progress.Message
+    @if (Scan.Progress.Total > 0)
+    {
+        <text> (@Scan.Progress.Processed.ToString("N0") / @Scan.Progress.Total.ToString("N0"))</text>
+    }
+    else if (Scan.Progress.IsActive && Scan.Progress.Processed > 0)
+    {
+        <text> (@Scan.Progress.Processed.ToString("N0") so far)</text>
+    }
+</p>
+
+@if (Scan.Progress.Error is not null)
+{
+    <div class="alert bad">
+        <strong>Scan could not complete.</strong>
+        <pre class="err">@Scan.Progress.Error</pre>
+    </div>
+}
+
+@if (_log.Count > 0)
+{
+    <details open="@Scan.Progress.IsActive">
+        <summary class="muted" style="cursor:pointer;margin-bottom:8px">
+            Scan log (@_log.Count entries)
+        </summary>
+        <div class="log">
+            @foreach (var entry in _log.AsEnumerable().Reverse())
+            {
+                <div class="@(entry.IsWarning ? "warn" : "")">
+                    <span class="ts">@entry.AtUtc.ToLocalTime().ToString("HH:mm:ss")</span> @entry.Text
+                </div>
+            }
+        </div>
+    </details>
+}
+
+@if (_stats is null)
+{
+    <p class="muted">Loading statistics...</p>
+}
+else
+{
+    @if (_stats.Placeholders > 0)
+    {
+        <div class="alert warn">
+            <strong>@_stats.Placeholders.ToString("N0") cloud-only file(s), @Hex.HumanBytes(_stats.PlaceholderBytes).</strong>
+            These are OneDrive placeholders: full size on paper, zero bytes on disk. Reading one downloads it.
+            Current policy is <strong>@Options.PlaceholderPolicy</strong>.
+            @if (Options.PlaceholderPolicy == PlaceholderPolicy.Skip)
+            {
+                <text> They are catalogued but never opened, so they cannot be deduplicated and can
+                never be deleted. <strong>If your scan found nothing, this is very likely why.</strong>
+                To include them, right-click the folder in File Explorer &rarr;
+                <em>Always keep on this device</em>, wait for OneDrive to finish, then scan again.
+                Alternatively set PlaceholderPolicy to Hydrate in appsettings.json.</text>
+            }
+            else
+            {
+                <text> They will be downloaded during the scan@(Options.MaxHydrationBytes > 0
+                    ? $", up to a budget of {Hex.HumanBytes(Options.MaxHydrationBytes)}" : "").</text>
+            }
+        </div>
+    }
+
+    @if (_stats.Quarantined > 0 && _stats.Quarantined >= _stats.TotalFiles / 2)
+    {
+        <div class="alert bad">
+            <strong>@_stats.Quarantined.ToString("N0") of @_stats.TotalFiles.ToString("N0")
+            catalogued file(s) are currently in quarantine.</strong>
+            Quarantined files are excluded from duplicate detection, which is why the group counts
+            below may all read zero. Nothing has been deleted - the files are sitting in the
+            quarantine folder. Go to <a href="history">History</a> to restore them, individually or
+            all at once.
+        </div>
+    }
+
+    @if (_stats.StaleRoots.Count > 0)
+    {
+        <div class="alert warn">
+            <strong>The catalogue still contains folders you are no longer scanning.</strong>
+            Their files continue to count towards every number below:
+            <ul>@foreach (var r in _stats.StaleRoots) { <li><code>@r</code></li> }</ul>
+            If you changed <code>Roots</code>, that is why the totals may not match what the last
+            scan reported. See <code>/_diag/stats</code> for a per-folder breakdown.
+        </div>
+    }
+
+    @if (_stats.UnhashedGroupMembers > 0)
+    {
+        <div class="alert warn">
+            <strong>@_stats.UnhashedGroupMembers.ToString("N0") duplicate-group file(s) are not yet
+            verified.</strong> Nothing is deleted without being read in full first, so these cannot
+            be cleaned up until they have a SHA-256. Run a scan - the final stage verifies every
+            group member - then rebuild the plan.
+        </div>
+    }
+
+    @if (!Ffmpeg.IsAvailable && _stats.Videos > 0)
+    {
+        <div class="alert warn">@Ffmpeg.StatusMessage</div>
+    }
+
+    <h2>Library</h2>
+    <div class="cards">
+        <div class="card"><div class="label">Files</div><div class="value">@_stats.TotalFiles.ToString("N0")</div></div>
+        <div class="card"><div class="label">Total size</div><div class="value">@Hex.HumanBytes(_stats.TotalBytes)</div></div>
+        <div class="card"><div class="label">Photos</div><div class="value">@_stats.Images.ToString("N0")</div></div>
+        <div class="card"><div class="label">Videos</div><div class="value">@_stats.Videos.ToString("N0")</div></div>
+        <div class="card"><div class="label">Hashed</div><div class="value">@_stats.Hashed.ToString("N0")</div></div>
+        <div class="card"><div class="label">Read errors</div>
+            <div class="value @(_stats.Errors > 0 ? "warn" : "")">@_stats.Errors.ToString("N0")</div></div>
+    </div>
+
+    <h2>Recoverable space</h2>
+    <div class="cards">
+        <div class="card"><div class="label">Exact duplicates</div>
+            <div class="value good">@Hex.HumanBytes(_stats.ExactWaste)</div>
+            <div class="muted">@_stats.ExactGroups.ToString("N0") group(s)</div></div>
+        <div class="card"><div class="label">Similar photos</div>
+            <div class="value">@Hex.HumanBytes(_stats.NearWaste)</div>
+            <div class="muted">@_stats.NearGroups.ToString("N0") group(s)</div></div>
+        <div class="card"><div class="label">Similar videos</div>
+            <div class="value">@Hex.HumanBytes(_stats.NearVideoWaste)</div>
+            <div class="muted">@_stats.NearVideoGroups.ToString("N0") group(s)</div></div>
+        <div class="card"><div class="label">Same filename</div>
+            <div class="value">@_stats.NameGroups.ToString("N0")</div>
+            <div class="muted">different content</div></div>
+        <div class="card"><div class="label">Approved for cleanup</div>
+            <div class="value good">@Hex.HumanBytes(_stats.ApprovedWaste)</div>
+            <div class="muted">@_stats.ApprovedGroups.ToString("N0") group(s)</div></div>
+        <div class="card"><div class="label">In quarantine</div>
+            <div class="value">@_stats.Quarantined.ToString("N0")</div></div>
+    </div>
+}
+
+@code {
+    private LibraryStats? _stats;
+    private IReadOnlyList<ScanLogEntry> _log = [];
+    private Timer? _ticker;
+    private ScanStage _lastStage = ScanStage.Idle;
+
+    private string StagePillClass => Scan.Progress.Stage switch
+    {
+        ScanStage.Failed => "bad",
+        ScanStage.Complete => "keeper",
+        _ => ""
+    };
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender) return;
+
+        // A timer rather than relying solely on the coordinator's event. Events fire from
+        // background threads at whatever rate a stage happens to produce them, and a stage that
+        // is slow or silent would otherwise leave the UI looking frozen. A steady half-second
+        // tick guarantees the page reflects reality.
+        _ticker = new Timer(_ => InvokeAsync(Tick), null, TimeSpan.Zero, TimeSpan.FromMilliseconds(500));
+        await Task.CompletedTask;
+    }
+
+    private async Task Tick()
+    {
+        _log = Scan.Progress.Snapshot();
+
+        // Refresh the (relatively expensive) database statistics only when the scan finishes,
+        // not on every tick.
+        var stage = Scan.Progress.Stage;
+        if (stage != _lastStage)
+        {
+            _lastStage = stage;
+            if (stage is ScanStage.Complete or ScanStage.Failed or ScanStage.Cancelled)
+                await Refresh();
+        }
+
+        StateHasChanged();
+    }
+
+    protected override async Task OnInitializedAsync()
+    {
+        _log = Scan.Progress.Snapshot();
+        _lastStage = Scan.Progress.Stage;
+        await Refresh();
+    }
+
+    private bool _confirmingFull;
+
+    private void StartScan()
+    {
+        Scan.Start();
+        _log = Scan.Progress.Snapshot();
+    }
+
+    /// <summary>Re-derives everything: fingerprints are recomputed with the current algorithm and
+    /// rows previously flagged as missing are reconsidered. Use after changing the similarity
+    /// settings, or when the catalogue looks out of step with what is on disk.</summary>
+    private void StartFullScan()
+    {
+        _confirmingFull = false;
+        Scan.Start(fullRescan: true);
+        _log = Scan.Progress.Snapshot();
+    }
+
+    private void Cancel() => Scan.Cancel();
+
+    private async Task Refresh()
+    {
+        try { _stats = await Stats.LoadAsync(); }
+        catch (Exception ex) { Scan.Progress.Log("Could not load statistics: " + ex.Message, true); }
+    }
+
+    public void Dispose() => _ticker?.Dispose();
+}
